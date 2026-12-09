@@ -2,7 +2,7 @@
 //  SwiftyCache.swift
 //  SwiftyCache
 //
-//  Version 1.0.4
+//  Version 1.0.5
 //
 //  Created by CodingIran on 2025/4/10.
 //

@@ -31,7 +31,7 @@ It supports Least-Recently-Used (LRU) eviction, with optional cost-based cleanup
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/codingiran/SwiftyCache.git", from: "1.0.0")
+    .package(url: "https://github.com/codingiran/SwiftyCache.git", from: "1.0.5")
 ]
 ```
 
