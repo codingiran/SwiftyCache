@@ -6,7 +6,7 @@
 [![Contact](https://img.shields.io/badge/contact-codingiran%40gmail.com-blue.svg)](mailto:codingiran@gmail.com)
 
 **SwiftyCache** is a lightweight, elegant, and performant in-memory cache written purely in Swift.  
-It supports Least-Recently-Used (LRU) eviction logic using Swift Collections’ [`OrderedDictionary`](https://github.com/apple/swift-collections), with optional cost-based cleanup and memory warning handling for Apple platforms.
+It supports Least-Recently-Used (LRU) eviction, with optional cost-based cleanup and memory warning handling for Apple platforms.
 
 > Simple. Fast. Swifty.
 
@@ -18,7 +18,7 @@ It supports Least-Recently-Used (LRU) eviction logic using Swift Collections’ 
 - ✅ Cost-based cleanup (`totalCostLimit`)
 - ✅ Count-based cleanup (`countLimit`)
 - ✅ Memory-pressure cleanup via `DispatchSourceMemoryPressure`
-- ✅ Actor-isolated thread-safe design
+- ✅ Actor-isolated and synchronous thread-safe APIs
 - ✅ No Objective-C / Foundation subclassing
 - ✅ 100% Swift + SPM support
 - ✅ Clean and minimal API
@@ -41,23 +41,15 @@ Then import where needed:
 import SwiftyCache
 ```
 
-### Dependency Versions
+### Requirements
 
-Swift Collections is pinned to `1.6.0` in both manifests. This exact requirement
-also applies when SwiftyCache is used as a dependency. Collections 1.6.0 requires
-Swift 6 or newer, so Swift 5.10 toolchains are no longer supported despite the
-retained `Package@swift-5.10.swift` manifest.
-
-The pin temporarily avoids the additional Swift Span compatibility-library
-dependency observed with Collections 1.7.0 in a macOS helper executable. It does not
-replace packaging validation: applications must still verify and deploy all dynamic
-libraries required by their installed helpers before updating this dependency.
+SwiftyCache uses Swift 5.10 or newer and has no external package dependencies.
 
 ---
 
 ## 🧩 Usage
 
-### Create a cache
+### Actor API
 
 ```swift
 let cache = SwiftyCache<String, Data>(
@@ -99,6 +91,27 @@ await cache.removeValue(forKey: "avatar")
 await cache.removeAllValues()
 ```
 
+### Synchronous API
+
+`SynchronousCache` offers the same initializer and operations as LRUCache 1.3.0 after changing the import and type name.
+
+```swift
+import SwiftyCache
+
+let cache = SynchronousCache<String, Int>(countLimit: 100, clearsOnMemoryPressure: true)
+cache.setValue(42, forKey: "answer", cost: 1)
+let containsAnswer = cache.hasValue(forKey: "answer") // Keeps the current LRU order.
+let answer = cache.value(forKey: "answer")
+cache.countLimit = 50
+cache.totalCostLimit = 100
+let keys = cache.orderedKeys
+cache.removeAll()
+```
+
+The synchronous API accepts signed costs and limits. It reports totals outside the `Int` range as `Int.min` or `Int.max` while keeping exact cost accounting internally. `keys` and `values` are snapshots in unspecified order, and `orderedKeys` and `orderedValues` follow LRU order. A synchronous cache can store a non-`Sendable` value for use in its current isolation domain. Sharing the cache across concurrency domains requires `Value: Sendable`.
+
+With Swift 6, the synchronous cache uses `Synchronization.Mutex` where available, including iOS 18, macOS 15, Mac Catalyst 18, tvOS 18, watchOS 11, and visionOS 2 or later. Older Apple systems and the Swift 5.10 toolchain use `NSLock`. On supported Apple systems, the cache clears on memory pressure when `clearsOnMemoryPressure` is enabled.
+
 ---
 
 ## 🧪 LRU Example
@@ -123,11 +136,11 @@ func lruExample() async {
 
 ## 🧱 Implementation Highlights
 
-- Using Swift actor for thread safety
+- Both APIs share the same LRU storage.
 - Implements `NSCache`-like API for easy integration
-- Built atop [`OrderedDictionary`](https://github.com/apple/swift-collections) to avoid managing doubly-linked list manually
-- Reorders keys internally on access to preserve LRU order
-- Minimal dependencies, cleanly integrated with `DispatchSourceMemoryPressure` for memory warnings
+- A dictionary maps keys to entries stored contiguously. Array indices link entries in LRU order.
+- Lookups, updates, and single-entry evictions take expected amortized O(1) time. Evicting multiple entries takes time proportional to the number evicted.
+- Integrates with `DispatchSourceMemoryPressure` for memory warnings on Apple platforms.
 
 ---
 
@@ -137,12 +150,15 @@ func lruExample() async {
 SwiftyCache/
 ├── Sources/
 │   └── SwiftyCache/
+│       ├── LRUStorage.swift
 │       ├── SwiftyCache.swift
+│       ├── SynchronousCache.swift
 │       └── Resources/
 │           └── PrivacyInfo.xcprivacy
 ├── Tests/
 │   └── SwiftyCacheTests/
-│       └── SwiftyCacheTests.swift
+│       ├── SwiftyCacheTests.swift
+│       └── SynchronousCacheTests.swift
 ├── Package.swift
 ├── Package@swift-5.10.swift
 └── README.md ← You are here

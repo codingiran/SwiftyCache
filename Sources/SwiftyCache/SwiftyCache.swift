@@ -7,8 +7,9 @@
 //  Created by CodingIran on 2025/4/10.
 //
 
-import Foundation
-import OrderedCollections
+#if canImport(Darwin)
+import Dispatch
+#endif
 
 // Enforce minimum Swift version for all platforms and build systems.
 #if swift(<5.10)
@@ -20,22 +21,22 @@ public final actor SwiftyCache<Key: Hashable & Sendable, Value: Sendable>: Senda
     public private(set) var name: String
 
     /// The current total cost of values in the cache
-    public private(set) var totalCost: Int = 0
+    public var totalCost: Int { storage.totalCost }
 
     /// The maximum total cost that the cache can hold before it starts evicting objects.
-    public private(set) var totalCostLimit: Int
+    public var totalCostLimit: Int { storage.totalCostLimit }
 
     /// The maximum number of objects the cache should hold.
-    public private(set) var countLimit: Int
+    public var countLimit: Int { storage.countLimit }
 
     /// Whether to clear the cache when memory pressure is detected
     public private(set) var clearOnMemoryPressure: Bool
 
-    /// The storage for the cache
-    private var storage: OrderedDictionary<Key, Entry> = [:]
+    @usableFromInline
+    var storage: LRUStorage<Key, Value>
 
     /// The memory pressure source
-    private let memoryPressureSource: SendableDispatchMemoryPressureSource
+    private let memoryPressureSource: CacheMemoryPressureSource?
 
     /// Initialize the cache with the specified `totalCostLimit` and `countLimit`
     /// - Parameters:
@@ -49,21 +50,20 @@ public final actor SwiftyCache<Key: Hashable & Sendable, Value: Sendable>: Senda
                 clearOnMemoryPressure: Bool = true)
     {
         self.name = name
-        self.totalCostLimit = Self.normalizedNonNegative(totalCostLimit)
-        self.countLimit = Self.normalizedNonNegative(countLimit)
+        self.storage = LRUStorage(totalCostLimit: max(0, totalCostLimit), countLimit: max(0, countLimit))
         self.clearOnMemoryPressure = clearOnMemoryPressure
-        memoryPressureSource = .init(eventMask: [.warning, .critical])
-        memoryPressureSource.setEventHandler { [weak self] in
+        memoryPressureSource = CacheMemoryPressureSource.make()
+        memoryPressureSource?.start { [weak self] in
             Task { [weak self] in
-                guard let self, await self.clearOnMemoryPressure else { return }
-                await self.removeAllValues()
+                await self?.handleMemoryPressure()
             }
         }
-        memoryPressureSource.activate()
     }
 
-    deinit {
-        memoryPressureSource.cancel()
+    func handleMemoryPressure() {
+        if clearOnMemoryPressure {
+            removeAllValues()
+        }
     }
 }
 
@@ -72,12 +72,12 @@ public final actor SwiftyCache<Key: Hashable & Sendable, Value: Sendable>: Senda
 public extension SwiftyCache {
     /// The number of values currently stored in the cache
     var count: Int {
-        storage.count
+        storage.entries.count
     }
 
     /// Whether the cache is empty
     var isEmpty: Bool {
-        storage.isEmpty
+        storage.entries.isEmpty
     }
 
     /// Whether the cache is not empty
@@ -86,13 +86,15 @@ public extension SwiftyCache {
     }
 
     /// Returns all keys in the cache from oldest to newest
+    @inlinable
     var allKeys: [Key] {
-        Array(storage.keys)
+        storage.orderedEntries { $0.key }
     }
 
     /// Returns all values in the cache from oldest to newest
+    @inlinable
     var allValues: [Value] {
-        storage.values.map(\.value)
+        storage.orderedEntries { $0.value }
     }
 
     /// Insert a value into the cache with optional `cost`
@@ -100,52 +102,42 @@ public extension SwiftyCache {
     ///   - value: The object to be stored in the cache.
     ///   - key: The key with which to associate the value.
     ///   - cost: The cost with which to associate the key-value pair.
+    @inlinable
     func setValue(_ value: Value?, forKey key: Key, cost: Int = 0) {
         guard let value else {
             removeValue(forKey: key)
             return
         }
-
-        let normalizedCost = Self.normalizedNonNegative(cost)
-
-        if let existing = storage.removeValue(forKey: key) {
-            totalCost -= existing.cost
+        let cost = max(0, cost)
+        guard cost <= storage.totalCostLimit else {
+            // An entry over the limit would be evicted after all the older entries.
+            storage.takeAll()
+            return
         }
-
-        storage[key] = Entry(value: value, cost: normalizedCost)
-        totalCost += normalizedCost
-
-        trimIfNeeded()
+        var discarded = LRUStorage<Key, Value>.Discarded()
+        storage.setValue(value, forKey: key, cost: cost, discarded: &discarded, refreshingKey: true)
     }
 
     /// Removes the value of the specified key in the cache.
     /// - Parameter key: The key identifying the value to be removed.
     /// - Returns: The value that was removed, or nil if no value is associated with key.
     @discardableResult
+    @inlinable
     func removeValue(forKey key: Key) -> Value? {
-        guard let removed = storage.removeValue(forKey: key) else {
-            return nil
-        }
-        totalCost -= removed.cost
-        return removed.value
+        storage.removeValue(forKey: key)?.value
     }
 
     /// Returns the value associated with a given key.
     /// - Parameter key: A key identifying the value.
     /// - Returns: The value associated with key, or nil if no value is associated with key.
+    @inlinable
     func value(forKey key: Key) -> Value? {
-        guard let entry = storage.removeValue(forKey: key) else {
-            return nil
-        }
-        // Move to the end (most recently used)
-        storage[key] = entry
-        return entry.value
+        storage.value(forKey: key, refreshingKey: true)
     }
 
     /// Empties the cache.
     func removeAllValues() {
-        storage.removeAll()
-        totalCost = 0
+        storage.takeAll()
     }
 
     /// Updates the cache name.
@@ -157,15 +149,19 @@ public extension SwiftyCache {
     /// Updates the total cost limit and trims existing values if needed.
     /// - Parameter limit: The new total cost limit. Negative values are normalized to zero.
     func setTotalCostLimit(_ limit: Int) {
-        totalCostLimit = Self.normalizedNonNegative(limit)
-        trimIfNeeded()
+        storage.totalCostLimit = max(0, limit)
+        var discarded = LRUStorage<Key, Value>.Discarded()
+        storage.trimIfNeeded(discarded: &discarded)
+        storage.compactIfNeeded()
     }
 
     /// Updates the count limit and trims existing values if needed.
     /// - Parameter limit: The new count limit. Negative values are normalized to zero.
     func setCountLimit(_ limit: Int) {
-        countLimit = Self.normalizedNonNegative(limit)
-        trimIfNeeded()
+        storage.countLimit = max(0, limit)
+        var discarded = LRUStorage<Key, Value>.Discarded()
+        storage.trimIfNeeded(discarded: &discarded)
+        storage.compactIfNeeded()
     }
 
     /// Updates whether memory-pressure events should clear the cache.
@@ -175,53 +171,30 @@ public extension SwiftyCache {
     }
 }
 
-// MARK: - Private
+// The source is configured once and then managed by Dispatch. Its handler is Sendable.
+final class CacheMemoryPressureSource: @unchecked Sendable {
+    #if canImport(Darwin)
+    private let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical])
 
-private extension SwiftyCache {
-    struct Entry {
-        let value: Value
-        let cost: Int
-
-        init(value: Value, cost: Int) {
-            self.value = value
-            self.cost = cost
-        }
-    }
-
-    func trimIfNeeded() {
-        while !storage.isEmpty, totalCost > totalCostLimit || count > countLimit {
-            let (_, entry) = storage.removeFirst()
-            totalCost -= entry.cost
-        }
-    }
-
-    static func normalizedNonNegative(_ value: Int) -> Int {
-        max(0, value)
-    }
-}
-
-// MARK: - Make `DispatchSourceMemoryPressure` Sendable
-
-private final class SendableDispatchMemoryPressureSource: @unchecked Sendable {
-    typealias DispatchSourceHandler = @Sendable @convention(block) () -> Void
-
-    let source: DispatchSourceMemoryPressure
-
-    init(eventMask: DispatchSource.MemoryPressureEvent, queue: DispatchQueue? = nil) {
-        source = DispatchSource.makeMemoryPressureSource(eventMask: eventMask, queue: queue)
-    }
-
-    func activate() {
-        source.activate()
-    }
-
-    func cancel() {
+    deinit {
         source.cancel()
     }
+    #endif
 
-    func setEventHandler(qos: DispatchQoS = .unspecified, flags: DispatchWorkItemFlags = [], handler: SendableDispatchMemoryPressureSource.DispatchSourceHandler?) {
-        source.setEventHandler(qos: qos, flags: flags) {
-            handler?()
-        }
+    private init() {}
+
+    static func make() -> CacheMemoryPressureSource? {
+        #if canImport(Darwin)
+        CacheMemoryPressureSource()
+        #else
+        nil
+        #endif
+    }
+
+    func start(_ handler: @escaping @Sendable () -> Void) {
+        #if canImport(Darwin)
+        source.setEventHandler(handler: handler)
+        source.activate()
+        #endif
     }
 }
